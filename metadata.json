@@ -1,0 +1,5 @@
+{
+  "name": "AI Photo Vault",
+  "description": "A secure, AI-powered photo album with EXIF preservation and automatic date-based archiving.",
+  "requestFramePermissions": []
+}
