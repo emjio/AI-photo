@@ -40,7 +40,16 @@ db.exec(`
     ai_description TEXT,
     ai_tags TEXT,
     mime_type TEXT,
-    size INTEGER
+    size INTEGER,
+    latitude REAL,
+    longitude REAL,
+    location_name TEXT
+  );
+  CREATE TABLE IF NOT EXISTS user_interactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT, -- 'search', 'tag_click', 'album_click', 'photo_view'
+    value TEXT,
+    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 `);
 
@@ -103,17 +112,25 @@ app.post("/api/photos/upload", authenticate, upload.single("photo"), async (req:
     const buffer = req.file.buffer;
     let exif: any = {};
     let takenDate = dayjs().format("YYYY-MM-DD HH:mm:ss");
+    let latitude: number | null = null;
+    let longitude: number | null = null;
 
     try {
       if (req.file.mimetype.startsWith("image/jpeg") || req.file.mimetype.startsWith("image/jpg")) {
         const parser = exifParser.create(buffer);
         const result = parser.parse();
         exif = result;
+        
         if (result.tags?.DateTimeOriginal) {
           takenDate = dayjs.unix(result.tags.DateTimeOriginal).format("YYYY-MM-DD HH:mm:ss");
+        } else if (result.tags?.CreateDate) {
+          takenDate = dayjs.unix(result.tags.CreateDate).format("YYYY-MM-DD HH:mm:ss");
         }
-      } else {
-        console.log("Skipping EXIF parsing for non-JPEG file:", req.file.mimetype);
+
+        if (result.tags?.GPSLatitude && result.tags?.GPSLongitude) {
+          latitude = result.tags.GPSLatitude;
+          longitude = result.tags.GPSLongitude;
+        }
       }
     } catch (e) {
       console.log("Error reading EXIF:", e);
@@ -136,8 +153,8 @@ app.post("/api/photos/upload", authenticate, upload.single("photo"), async (req:
 
     const relativePath = path.relative(UPLOADS_DIR, filePath);
     const stmt = db.prepare(`
-      INSERT INTO photos (filename, original_name, path, taken_date, exif_data, ai_description, ai_tags, mime_type, size)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO photos (filename, original_name, path, taken_date, exif_data, ai_description, ai_tags, mime_type, size, latitude, longitude)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const result = stmt.run(
       filename,
@@ -148,7 +165,9 @@ app.post("/api/photos/upload", authenticate, upload.single("photo"), async (req:
       "", // ai_description
       "", // ai_tags
       req.file.mimetype,
-      req.file.size
+      req.file.size,
+      latitude,
+      longitude
     );
 
     res.json({ id: result.lastInsertRowid, success: true, photo: {
@@ -204,9 +223,14 @@ app.get("/api/photos/search", authenticate, (req, res) => {
 // Update Photo AI Data
 app.post("/api/photos/:id/ai", authenticate, (req, res) => {
   const { id } = req.params;
-  const { description, tags } = req.body;
-  db.prepare("UPDATE photos SET ai_description = ?, ai_tags = ? WHERE id = ?")
-    .run(description, tags, id);
+  const { description, tags, location_name } = req.body;
+  if (location_name) {
+    db.prepare("UPDATE photos SET ai_description = ?, ai_tags = ?, location_name = ? WHERE id = ?")
+      .run(description, tags, location_name, id);
+  } else {
+    db.prepare("UPDATE photos SET ai_description = ?, ai_tags = ? WHERE id = ?")
+      .run(description, tags, id);
+  }
   res.json({ success: true });
 });
 
@@ -218,6 +242,59 @@ app.get("/api/photos/pending-scan", authenticate, (req, res) => {
 
 // Serve Photos
 app.use("/uploads", authenticate, express.static(UPLOADS_DIR));
+
+// Delete Photo
+app.delete("/api/photos/:id", authenticate, (req, res) => {
+  const id = parseInt(req.params.id);
+  console.log(`[Backend] Attempting to delete photo ID: ${id}`);
+  
+  const photo: any = db.prepare("SELECT path FROM photos WHERE id = ?").get(id);
+  
+  if (photo) {
+    const filePath = path.join(UPLOADS_DIR, photo.path);
+    console.log(`[Backend] Found photo at path: ${filePath}`);
+    
+    if (fs.existsSync(filePath)) {
+      try {
+        fs.unlinkSync(filePath);
+        console.log(`[Backend] Successfully deleted file: ${filePath}`);
+      } catch (err) {
+        console.error(`[Backend] Error deleting file: ${err}`);
+      }
+    } else {
+      console.warn(`[Backend] File not found on disk: ${filePath}`);
+    }
+    
+    const result = db.prepare("DELETE FROM photos WHERE id = ?").run(id);
+    console.log(`[Backend] Database delete result:`, result);
+    
+    if (result.changes > 0) {
+      res.json({ success: true, deleted: result.changes });
+    } else {
+      console.error(`[Backend] Failed to delete photo from database. ID: ${id}`);
+      res.status(500).json({ error: "Failed to delete from database" });
+    }
+  } else {
+    console.warn(`[Backend] Photo not found in database with ID: ${id}`);
+    res.status(404).json({ error: "Photo not found" });
+  }
+});
+
+// Record Interaction
+app.post("/api/interactions", authenticate, (req, res) => {
+  const { type, value } = req.body;
+  db.prepare("INSERT INTO user_interactions (type, value) VALUES (?, ?)").run(type, value);
+  res.json({ success: true });
+});
+
+// Get Interaction Summary for AI
+app.get("/api/interactions/summary", authenticate, (req, res) => {
+  const searches = db.prepare("SELECT value, COUNT(*) as count FROM user_interactions WHERE type = 'search' GROUP BY value ORDER BY count DESC LIMIT 10").all();
+  const tags = db.prepare("SELECT value, COUNT(*) as count FROM user_interactions WHERE type = 'tag_click' GROUP BY value ORDER BY count DESC LIMIT 10").all();
+  const albums = db.prepare("SELECT value, COUNT(*) as count FROM user_interactions WHERE type = 'album_click' GROUP BY value ORDER BY count DESC LIMIT 10").all();
+  
+  res.json({ searches, tags, albums, currentTime: new Date().toISOString() });
+});
 
 // Start Server
 async function startServer() {

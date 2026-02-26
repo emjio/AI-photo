@@ -15,8 +15,29 @@ import {
   Image as ImageIcon,
   Clock,
   LayoutGrid,
-  FolderHeart
+  FolderHeart,
+  QrCode,
+  Smartphone,
+  CheckCircle2,
+  RefreshCw,
+  Map as MapIcon,
+  MapPin,
+  Navigation,
+  Trash2
 } from "lucide-react";
+import { QRCodeSVG } from "qrcode.react";
+import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+
+// Fix Leaflet marker icon issue
+// @ts-ignore
+delete L.Icon.Default.prototype._getIconUrl;
+L.Icon.Default.mergeOptions({
+  iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
+  iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
+  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
+});
 import { motion, AnimatePresence } from "motion/react";
 import { useDropzone } from "react-dropzone";
 import dayjs from "dayjs";
@@ -41,6 +62,9 @@ interface Photo {
   ai_tags: string;
   mime_type: string;
   size: number;
+  latitude?: number;
+  longitude?: number;
+  location_name?: string;
 }
 
 export default function App() {
@@ -53,7 +77,98 @@ export default function App() {
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [isAISearching, setIsAISearching] = useState(false);
-  const [viewMode, setViewMode] = useState<'timeline' | 'albums'>('timeline');
+  const [isRemoteImportOpen, setIsRemoteImportOpen] = useState(false);
+  const [aiResponse, setAiResponse] = useState<{ message: string, thinking: string, count?: number } | null>(null);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [viewMode, setViewMode] = useState<'timeline' | 'albums' | 'map'>('timeline');
+  const [guessYouLikeAlbum, setGuessYouLikeAlbum] = useState<{ name: string, photos: Photo[] } | null>(null);
+  const [isGeneratingGuess, setIsGeneratingGuess] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{ message: string, onConfirm: () => void } | null>(null);
+  const [notification, setNotification] = useState<{ message: string, type: 'success' | 'error' | 'info' } | null>(null);
+
+  const showNotification = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
+    setNotification({ message, type });
+    setTimeout(() => setNotification(null), 3000);
+  };
+
+  const recordInteraction = async (type: string, value: string) => {
+    if (!token) return;
+    try {
+      await fetch("/api/interactions", {
+        method: "POST",
+        headers: { 
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ type, value })
+      });
+    } catch (e) {
+      console.error("Failed to record interaction");
+    }
+  };
+
+  const generateGuessYouLike = async () => {
+    if (!token || isGeneratingGuess || photos.length === 0) return;
+    setIsGeneratingGuess(true);
+    
+    try {
+      const res = await fetch("/api/interactions/summary", {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const summary = await res.json();
+      
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey) throw new Error("API Key not found");
+
+      const model = new ChatGoogleGenerativeAI({
+        model: "gemini-3-flash-preview",
+        apiKey: apiKey,
+      });
+
+      const message = new HumanMessage({
+        content: `你是一个专业的相册推荐助手。
+        当前时间: ${summary.currentTime}
+        用户最近的搜索词: ${summary.searches.map((s: any) => s.value).join(", ")}
+        用户点击过的标签: ${summary.tags.map((t: any) => t.value).join(", ")}
+        用户点击过的相册: ${summary.albums.map((a: any) => a.value).join(", ")}
+        
+        基于以上信息和当前季节/时间，请为用户推荐一个“猜你喜欢”的相册主题。
+        这个主题应该是一个具体的关键词（中文），能够用于搜索现有的照片。
+        同时给出一个吸引人的相册名称。
+        
+        请以 JSON 格式返回：
+        - keyword: 用于搜索照片的关键词。
+        - albumName: 相册的标题（例如：冬日暖阳、回忆里的老地方、最近的旅行）。
+        
+        只返回 JSON。`
+      });
+
+      const response = await model.invoke([message]);
+      const content = typeof response.content === 'string' ? response.content : JSON.stringify(response.content);
+      const result = JSON.parse(content);
+      
+      const searchResults = await fetchPhotos(result.keyword);
+      if (searchResults.length > 0) {
+        setGuessYouLikeAlbum({
+          name: result.albumName,
+          photos: searchResults.slice(0, 12)
+        });
+      }
+    } catch (e) {
+      console.error("Failed to generate Guess You Like album", e);
+    } finally {
+      setIsGeneratingGuess(false);
+    }
+  };
+
+  useEffect(() => {
+    if (viewMode === 'albums' && !guessYouLikeAlbum) {
+      generateGuessYouLike();
+    }
+  }, [viewMode]);
+
+  // Extract all unique tags
+  const allTags = Array.from(new Set(photos.flatMap((p: Photo) => p.ai_tags ? p.ai_tags.split(',').map(t => t.trim()) : []))).filter(Boolean).sort() as string[];
 
   // Grouping logic for Timeline
   const groupedPhotos = photos.reduce((acc: Record<string, Photo[]>, photo) => {
@@ -101,6 +216,18 @@ export default function App() {
   };
 
   useEffect(() => {
+    // Handle remote upload route
+    if (window.location.pathname === "/remote-upload") {
+      const params = new URLSearchParams(window.location.search);
+      const remoteToken = params.get("token");
+      if (remoteToken) {
+        localStorage.setItem("vault_token", remoteToken);
+        setToken(remoteToken);
+        setIsUploadOpen(true); // Open upload modal immediately for mobile
+        // Clear URL params to avoid re-setting
+        window.history.replaceState({}, document.title, "/");
+      }
+    }
     checkAuthStatus();
   }, []);
 
@@ -122,16 +249,18 @@ export default function App() {
     }
   };
 
-  const fetchPhotos = async (query?: string) => {
+  const fetchPhotos = async (query?: string): Promise<Photo[]> => {
     setLoading(true);
     try {
-      const url = query ? `/api/photos/search?q=${encodeURIComponent(query)}` : "/api/photos";
+      const baseUrl = query ? `/api/photos/search?q=${encodeURIComponent(query)}` : "/api/photos";
+      const url = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
         const data = await res.json();
         setPhotos(data);
+        return data;
       } else if (res.status === 401) {
         handleLogout();
       }
@@ -140,6 +269,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
+    return [];
   };
 
   const handleLogin = async (password: string, isSetup: boolean) => {
@@ -159,10 +289,10 @@ export default function App() {
           setToken(data.token);
         }
       } else {
-        alert(data.error || "Authentication failed");
+        showNotification(data.error || "Authentication failed", "error");
       }
     } catch (e) {
-      alert("An error occurred");
+      showNotification("An error occurred", "error");
     }
   };
 
@@ -180,39 +310,111 @@ export default function App() {
   const handleAISearch = async () => {
     if (!searchQuery.trim() || isAISearching) return;
     setIsAISearching(true);
+    setAiResponse({ message: "", thinking: "正在理解您的搜索意图..." });
     
     try {
       const apiKey = process.env.GEMINI_API_KEY;
       if (!apiKey) throw new Error("API Key not found");
 
       const model = new ChatGoogleGenerativeAI({
-        model: "gemini-3-flash-preview", // Use a faster model for search intent
+        model: "gemini-3-flash-preview",
         apiKey: apiKey,
       });
 
       const message = new HumanMessage({
-        content: `你是一个相册助手。用户输入了一句搜索指令： "${searchQuery}"。
-        请从这句话中提取出最关键的搜索关键词（中文），用于在数据库中匹配照片的描述和标签。
-        只返回关键词，用空格分隔。不要返回任何其他解释。
-        例如：
-        输入： "找出所有在海边拍的照片" -> 返回： "海边 沙滩 大海"
-        输入： "我想看有猫的照片" -> 返回： "猫 宠物"
-        输入： "${searchQuery}" -> 返回：`
+        content: `你是一个专业的相册智能助手。用户输入了一句搜索指令： "${searchQuery}"。
+        你的任务是：
+        1. 提取出最关键的搜索关键词（中文），用于匹配照片的描述和标签。
+        2. 给用户一个简短、友好的回复，说明你找到了什么。
+        3. 如果用户问了数量相关的问题（例如“有多少张”），请在回复中预留一个占位符 {count}，我稍后会填入实际搜索到的数量。
+        
+        请以 JSON 格式返回，包含以下字段：
+        - keywords: 提取出的关键词字符串，用空格分隔。
+        - thinking: 你的思考过程（例如：用户想看冬天的照片，我将搜索“雪”、“冬季”、“冰”等关键词）。
+        - reply: 你对用户的回复（例如：好的，我为您找到了 {count} 张充满冬日气息的照片...）。
+        
+        只返回 JSON，不要有任何其他文字。`
       });
 
       const response = await model.invoke([message]);
-      const keywords = (response.content as string).trim();
+      const content = typeof response.content === 'string' ? response.content : JSON.stringify(response.content);
+      const result = JSON.parse(content);
       
-      console.log("AI Search Keywords:", keywords);
-      setSearchQuery(keywords);
-      fetchPhotos(keywords);
+      console.log("AI Search Result:", result);
+      recordInteraction('search', searchQuery);
+      const searchResults = await fetchPhotos(result.keywords);
+      
+      setAiResponse({
+        message: result.reply.replace("{count}", searchResults.length.toString()),
+        thinking: result.thinking,
+        count: searchResults.length
+      });
     } catch (e) {
       console.error("AI Search failed", e);
-      alert("AI 搜索解析失败，将尝试普通搜索");
+      setAiResponse({
+        message: "抱歉，我刚才走神了，尝试直接为您搜索...",
+        thinking: "AI 解析失败"
+      });
       fetchPhotos(searchQuery);
     } finally {
       setIsAISearching(false);
     }
+  };
+
+  const clearSearch = () => {
+    setSearchQuery("");
+    setSelectedTags([]);
+    setAiResponse(null);
+    fetchPhotos();
+  };
+
+  const toggleTag = (tag: string) => {
+    recordInteraction('tag_click', tag);
+    setSelectedTags(prev => {
+      const next = prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag];
+      
+      // When filtering by tags, automatically switch to timeline view to show results
+      setViewMode('timeline');
+      
+      if (next.length > 0) {
+        fetchPhotos(next.join(" "));
+      } else {
+        fetchPhotos();
+      }
+      return next;
+    });
+  };
+
+  const handleDeletePhoto = async (id: number) => {
+    console.log("Attempting to delete photo:", id);
+    if (!token) {
+      showNotification("登录已过期，请重新登录", "error");
+      return;
+    }
+    
+    setConfirmDialog({
+      message: "确定要删除这张照片吗？此操作不可撤销。",
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/photos/${id}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (res.ok) {
+            setSelectedPhoto(null);
+            setGuessYouLikeAlbum(null); // Force regeneration of AI recommendation
+            await fetchPhotos(searchQuery);
+            showNotification("照片已删除", "success");
+          } else {
+            const errorData = await res.json();
+            showNotification(errorData.error || "删除失败", "error");
+          }
+        } catch (e) {
+          showNotification("删除过程中出错", "error");
+        }
+        setConfirmDialog(null);
+      }
+    });
   };
 
   const handleAIScan = async () => {
@@ -225,7 +427,7 @@ export default function App() {
       const pendingPhotos = await res.json();
       
       if (pendingPhotos.length === 0) {
-        alert("没有需要扫描的照片");
+        showNotification("没有需要扫描的照片", "info");
         return;
       }
 
@@ -241,7 +443,7 @@ export default function App() {
             reader.readAsDataURL(blob);
           });
 
-          const aiResult = await analyzeWithLangChain(base64, photo.mime_type);
+          const aiResult = await (analyzeWithLangChain as any)(base64, photo.mime_type, photo.latitude, photo.longitude);
           
           await fetch(`/api/photos/${photo.id}/ai`, {
             method: "POST",
@@ -257,16 +459,16 @@ export default function App() {
         }
       }
 
-      alert(`AI 扫描完成！共处理了 ${count} 张照片。`);
+      showNotification(`AI 扫描完成！共处理了 ${count} 张照片。`, "success");
       fetchPhotos();
     } catch (e) {
-      alert("扫描过程中出错");
+      showNotification("扫描过程中出错", "error");
     } finally {
       setIsScanning(false);
     }
   };
 
-  const analyzeWithLangChain = async (base64: string, mimeType: string) => {
+  const analyzeWithLangChain = async (base64: string, mimeType: string, lat?: number, lng?: number) => {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) throw new Error("API Key not found");
 
@@ -275,11 +477,18 @@ export default function App() {
       apiKey: apiKey,
     });
 
+    const locationInfo = (lat && lng) ? `。这张照片包含地理位置信息（纬度: ${lat}, 经度: ${lng}），请在描述中尝试提及具体的地理位置或地名。` : "";
+
     const message = new HumanMessage({
       content: [
         {
           type: "text",
-          text: "请用中文描述这张照片（一句话），并提供5个以逗号分隔的标签。格式如下：\n描述: [描述内容]\n标签: [标签1, 标签2, ...]",
+          text: `请用中文描述这张照片（一句话），并提供5个以逗号分隔的标签。${locationInfo}
+          同时，如果能识别出具体地名，请在返回中包含地名。
+          格式如下：
+          描述: [描述内容]
+          标签: [标签1, 标签2, ...]
+          地名: [识别出的地名，若无则填“未知”]`,
         },
         {
           type: "image_url",
@@ -293,10 +502,12 @@ export default function App() {
     
     const descriptionMatch = text.match(/描述:\s*(.*)/);
     const tagsMatch = text.match(/标签:\s*(.*)/);
+    const locationMatch = text.match(/地名:\s*(.*)/);
 
     return {
       description: descriptionMatch ? descriptionMatch[1].trim() : "",
       tags: tagsMatch ? tagsMatch[1].trim() : "",
+      location_name: locationMatch && locationMatch[1].trim() !== "未知" ? locationMatch[1].trim() : undefined
     };
   };
 
@@ -329,29 +540,6 @@ export default function App() {
             <h1 className="text-xl font-semibold tracking-tight hidden sm:block">AI Photo Vault</h1>
           </div>
 
-          <form onSubmit={onSearch} className="flex-1 max-w-md mx-4 relative group">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-white/40 group-focus-within:text-white/70 transition-colors" />
-            <input 
-              type="text"
-              placeholder="试试：'找出去年夏天在海边的照片'..."
-              className="w-full bg-white/5 border border-white/10 rounded-full py-2 pl-10 pr-12 text-sm focus:outline-none focus:border-white/30 transition-colors"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            <button
-              type="button"
-              onClick={handleAISearch}
-              disabled={isAISearching}
-              className={cn(
-                "absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-full transition-all",
-                isAISearching ? "bg-white text-black animate-pulse" : "text-white/40 hover:text-white hover:bg-white/10"
-              )}
-              title="AI 语义搜索"
-            >
-              {isAISearching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
-            </button>
-          </form>
-
           <div className="flex items-center gap-2">
             <div className="flex bg-white/5 rounded-full p-1 mr-2">
               <button 
@@ -374,6 +562,16 @@ export default function App() {
               >
                 <FolderHeart className="w-4 h-4" />
               </button>
+              <button 
+                onClick={() => setViewMode('map')}
+                className={cn(
+                  "p-1.5 rounded-full transition-all",
+                  viewMode === 'map' ? "bg-white text-black shadow-lg" : "text-white/40 hover:text-white"
+                )}
+                title="Photo Map"
+              >
+                <MapIcon className="w-4 h-4" />
+              </button>
             </div>
             <button 
               onClick={handleAIScan}
@@ -385,6 +583,13 @@ export default function App() {
               title="AI 智能扫描未标记图片"
             >
               {isScanning ? <Loader2 className="w-5 h-5 animate-spin" /> : <Tag className="w-5 h-5 text-white/60 group-hover:text-white" />}
+            </button>
+            <button 
+              onClick={() => setIsRemoteImportOpen(true)}
+              className="p-2 hover:bg-white/10 rounded-full transition-colors text-white/60 hover:text-white"
+              title="Remote Import"
+            >
+              <Smartphone className="w-5 h-5" />
             </button>
             <button 
               onClick={() => setIsUploadOpen(true)}
@@ -405,8 +610,61 @@ export default function App() {
       </header>
 
       {/* Content */}
-      <main className="max-w-7xl mx-auto px-4 py-8 flex gap-8">
+      <main className="max-w-7xl mx-auto px-4 py-8 flex gap-8 pb-32">
         <div className="flex-1 min-w-0">
+          {/* Search Status & Clear Button */}
+          {(searchQuery || selectedTags.length > 0 || aiResponse) && (
+            <motion.div 
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="mb-6 flex items-center justify-between bg-white/5 border border-white/10 rounded-2xl p-4"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-8 h-8 bg-white/10 rounded-full flex items-center justify-center">
+                  <Search className="w-4 h-4 text-white/60" />
+                </div>
+                <div>
+                  <p className="text-sm font-medium">
+                    {searchQuery ? `正在查看 "${searchQuery}" 的搜索结果` : "正在按标签筛选"}
+                  </p>
+                  <p className="text-[10px] text-white/40 uppercase tracking-wider">
+                    找到 {photos.length} 张相关照片
+                  </p>
+                </div>
+              </div>
+              <button 
+                onClick={clearSearch}
+                className="flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/20 rounded-xl text-xs font-bold transition-all"
+              >
+                <X className="w-3.5 h-3.5" />
+                返回全部照片
+              </button>
+            </motion.div>
+          )}
+
+          {/* Tag Filtering Bar */}
+          {allTags.length > 0 && (
+            <div className="mb-8 overflow-x-auto scrollbar-hide flex items-center gap-2 pb-2">
+              <div className="flex items-center gap-2 px-1">
+                <Tag className="w-4 h-4 text-white/20 shrink-0" />
+                {allTags.map(tag => (
+                  <button
+                    key={tag}
+                    onClick={() => toggleTag(tag)}
+                    className={cn(
+                      "px-3 py-1 rounded-full text-xs font-medium transition-all whitespace-nowrap border",
+                      selectedTags.includes(tag) 
+                        ? "bg-white text-black border-white" 
+                        : "bg-white/5 text-white/60 border-white/10 hover:border-white/30 hover:text-white"
+                    )}
+                  >
+                    {tag}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {photos.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-20 text-white/40">
               <ImageIcon className="w-16 h-16 mb-4 opacity-20" />
@@ -439,8 +697,52 @@ export default function App() {
                 </section>
               ))}
             </div>
-          ) : (
+          ) : viewMode === 'albums' ? (
             <div className="space-y-12">
+              {guessYouLikeAlbum && (
+                <motion.div
+                  initial={{ opacity: 0, y: 20 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="relative overflow-hidden rounded-[2.5rem] bg-gradient-to-br from-indigo-500/20 via-purple-500/20 to-pink-500/20 border border-white/10 p-8 mb-12"
+                >
+                  <div className="relative z-10 flex flex-col md:flex-row items-center gap-8">
+                    <div className="w-full md:w-64 aspect-square rounded-3xl overflow-hidden shadow-2xl rotate-3 hover:rotate-0 transition-transform duration-500">
+                      <img 
+                        src={`/uploads/${guessYouLikeAlbum.photos[0].path}?token=${token}`} 
+                        className="w-full h-full object-cover"
+                        alt="Guess You Like"
+                      />
+                    </div>
+                    <div className="flex-1 text-center md:text-left">
+                      <div className="inline-flex items-center gap-2 px-3 py-1 bg-white/10 backdrop-blur-md rounded-full border border-white/10 mb-4">
+                        <span className="w-2 h-2 bg-pink-500 rounded-full animate-pulse" />
+                        <span className="text-[10px] font-bold uppercase tracking-widest text-white/80">Guess You Like</span>
+                      </div>
+                      <h2 className="text-4xl md:text-5xl font-black mb-4 tracking-tighter">
+                        {guessYouLikeAlbum.name}
+                      </h2>
+                      <p className="text-white/60 mb-8 max-w-lg">
+                        基于您的搜索历史、点击偏好以及当前时间，我们为您精心挑选了这些瞬间。
+                      </p>
+                      <button 
+                        onClick={() => {
+                          recordInteraction('album_click', guessYouLikeAlbum.name);
+                          setSearchQuery(guessYouLikeAlbum.name);
+                          setViewMode('timeline');
+                          setPhotos(guessYouLikeAlbum.photos);
+                        }}
+                        className="px-8 py-4 bg-white text-black font-bold rounded-2xl hover:scale-105 active:scale-95 transition-all shadow-xl"
+                      >
+                        立即查看
+                      </button>
+                    </div>
+                  </div>
+                  {/* Background Accents */}
+                  <div className="absolute top-0 right-0 w-64 h-64 bg-purple-500/10 blur-[100px] -mr-32 -mt-32" />
+                  <div className="absolute bottom-0 left-0 w-64 h-64 bg-indigo-500/10 blur-[100px] -ml-32 -mb-32" />
+                </motion.div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
                 {aiAlbums.map((album, idx) => (
                   <motion.div 
@@ -450,6 +752,7 @@ export default function App() {
                     transition={{ delay: idx * 0.05 }}
                     className="group relative bg-white/5 border border-white/10 rounded-3xl p-4 hover:border-white/30 transition-all cursor-pointer"
                     onClick={() => {
+                      recordInteraction('album_click', album.name);
                       setSearchQuery(album.name);
                       setViewMode('timeline');
                       fetchPhotos(album.name);
@@ -480,6 +783,37 @@ export default function App() {
                   </motion.div>
                 ))}
               </div>
+            </div>
+          ) : (
+            <div className="h-[calc(100vh-16rem)] rounded-3xl overflow-hidden border border-white/10 bg-white/5">
+              <MapContainer 
+                center={[35, 105]} 
+                zoom={4} 
+                style={{ height: '100%', width: '100%' }}
+                className="z-0"
+              >
+                <TileLayer
+                  url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                  attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                />
+                {photos.filter(p => p.latitude && p.longitude).map(photo => (
+                  <Marker 
+                    key={photo.id} 
+                    position={[photo.latitude!, photo.longitude!]}
+                  >
+                    <Popup className="custom-popup">
+                      <div className="w-48">
+                        <img 
+                          src={`/uploads/${photo.path}?token=${token}`} 
+                          className="w-full aspect-square object-cover rounded-lg mb-2"
+                        />
+                        <p className="text-xs font-bold truncate">{photo.original_name}</p>
+                        <p className="text-[10px] text-gray-500">{photo.location_name || "未知地点"}</p>
+                      </div>
+                    </Popup>
+                  </Marker>
+                ))}
+              </MapContainer>
             </div>
           )}
         </div>
@@ -512,6 +846,88 @@ export default function App() {
         )}
       </main>
 
+      {/* AI Conversational Search Bar at Bottom */}
+      <div className="fixed bottom-0 left-0 right-0 z-50 p-4 pointer-events-none">
+        <div className="max-w-3xl mx-auto pointer-events-auto">
+          <AnimatePresence>
+            {aiResponse && (
+              <motion.div
+                initial={{ opacity: 0, y: 20 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 20 }}
+                className="mb-4 bg-black/90 backdrop-blur-xl border border-white/10 rounded-2xl p-4 shadow-2xl"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="w-8 h-8 bg-white rounded-lg flex items-center justify-center shrink-0">
+                    <Camera className="text-black w-5 h-5" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    {aiResponse.thinking && (
+                      <div className="flex items-center gap-2 mb-1">
+                        <Loader2 className={cn("w-3 h-3 text-white/40", isAISearching && "animate-spin")} />
+                        <span className="text-[10px] uppercase tracking-widest text-white/40 font-bold">
+                          Thinking: {aiResponse.thinking}
+                        </span>
+                      </div>
+                    )}
+                    <p className="text-sm text-white/90 leading-relaxed">
+                      {aiResponse.message || "正在处理您的请求..."}
+                    </p>
+                  </div>
+                  <button 
+                    onClick={() => setAiResponse(null)}
+                    className="p-1 hover:bg-white/10 rounded-full text-white/40"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          <div className="relative group">
+            <div className="absolute inset-0 bg-white/5 backdrop-blur-2xl rounded-2xl -m-1 opacity-0 group-focus-within:opacity-100 transition-opacity" />
+            <form 
+              onSubmit={(e) => { e.preventDefault(); handleAISearch(); }}
+              className="relative bg-white/10 border border-white/20 rounded-2xl flex items-center p-1 shadow-2xl"
+            >
+              <div className="pl-4 pr-2 text-white/40">
+                <Search className="w-5 h-5" />
+              </div>
+              <input 
+                type="text"
+                placeholder="与 AI 对话搜索：'找出去年夏天在海边的照片'..."
+                className="flex-1 bg-transparent py-4 text-sm focus:outline-none"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {searchQuery && (
+                <button 
+                  type="button"
+                  onClick={clearSearch}
+                  className="p-2 hover:bg-white/10 rounded-full text-white/40 mr-1"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={isAISearching || !searchQuery.trim()}
+                className={cn(
+                  "mx-1 px-6 py-3 rounded-xl font-bold text-sm transition-all flex items-center gap-2",
+                  isAISearching || !searchQuery.trim()
+                    ? "bg-white/5 text-white/20 cursor-not-allowed"
+                    : "bg-white text-black hover:bg-white/90 active:scale-95"
+                )}
+              >
+                {isAISearching ? <Loader2 className="w-4 h-4 animate-spin" /> : <ChevronRight className="w-4 h-4" />}
+                <span>AI 搜索</span>
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
+
       {/* Modals */}
       <AnimatePresence>
         {isUploadOpen && (
@@ -525,15 +941,101 @@ export default function App() {
             analyzeWithLangChain={analyzeWithLangChain}
           />
         )}
+        {isRemoteImportOpen && (
+          <RemoteImportModal 
+            token={token!} 
+            onClose={() => setIsRemoteImportOpen(false)} 
+            onRefresh={fetchPhotos}
+          />
+        )}
         {selectedPhoto && (
           <PhotoDetail 
             photo={selectedPhoto} 
-            token={token}
+            token={token!}
             onClose={() => setSelectedPhoto(null)} 
+            onDelete={handleDeletePhoto}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Custom Dialogs */}
+      <AnimatePresence>
+        {confirmDialog && (
+          <ConfirmDialog 
+            message={confirmDialog.message} 
+            onConfirm={confirmDialog.onConfirm} 
+            onCancel={() => setConfirmDialog(null)} 
+          />
+        )}
+        {notification && (
+          <Notification 
+            message={notification.message} 
+            type={notification.type} 
+            onClose={() => setNotification(null)} 
           />
         )}
       </AnimatePresence>
     </div>
+  );
+}
+
+function ConfirmDialog({ message, onConfirm, onCancel }: { message: string, onConfirm: () => void, onCancel: () => void }) {
+  return (
+    <div className="fixed inset-0 z-[200] flex items-center justify-center p-4">
+      <motion.div 
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0 }}
+        onClick={onCancel}
+        className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+      />
+      <motion.div 
+        initial={{ opacity: 0, scale: 0.95, y: 20 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.95, y: 20 }}
+        className="relative w-full max-w-sm bg-[#1a1a1a] border border-white/10 rounded-3xl p-6 shadow-2xl"
+      >
+        <h3 className="text-xl font-bold mb-2">确认操作</h3>
+        <p className="text-white/60 mb-8">{message}</p>
+        <div className="flex gap-3">
+          <button 
+            onClick={onCancel}
+            className="flex-1 px-4 py-3 bg-white/5 hover:bg-white/10 rounded-xl font-bold transition-colors"
+          >
+            取消
+          </button>
+          <button 
+            onClick={onConfirm}
+            className="flex-1 px-4 py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold transition-colors"
+          >
+            确认删除
+          </button>
+        </div>
+      </motion.div>
+    </div>
+  );
+}
+
+function Notification({ message, type, onClose }: { message: string, type: 'success' | 'error' | 'info', onClose: () => void }) {
+  const icons = {
+    success: <CheckCircle2 className="w-5 h-5 text-emerald-500" />,
+    error: <X className="w-5 h-5 text-red-500" />,
+    info: <Info className="w-5 h-5 text-blue-500" />
+  };
+
+  return (
+    <motion.div 
+      initial={{ opacity: 0, y: 50 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 50 }}
+      className="fixed bottom-8 left-1/2 -translate-x-1/2 z-[200] flex items-center gap-3 px-6 py-4 bg-[#1a1a1a] border border-white/10 rounded-2xl shadow-2xl min-w-[300px]"
+    >
+      {icons[type]}
+      <p className="text-sm font-medium flex-1">{message}</p>
+      <button onClick={onClose} className="p-1 hover:bg-white/5 rounded-lg transition-colors">
+        <X className="w-4 h-4 text-white/40" />
+      </button>
+    </motion.div>
   );
 }
 
@@ -627,7 +1129,7 @@ function UploadModal({ token, onClose, onSuccess, analyzeWithLangChain }: { toke
             const reader = new FileReader();
             reader.onloadend = async () => {
               try {
-                const aiResult = await analyzeWithLangChain(reader.result as string, file.type);
+                const aiResult = await (analyzeWithLangChain as any)(reader.result as string, file.type, data.photo.latitude, data.photo.longitude);
                 await fetch(`/api/photos/${data.photo.id}/ai`, {
                   method: "POST",
                   headers: { 
@@ -722,12 +1224,12 @@ function UploadModal({ token, onClose, onSuccess, analyzeWithLangChain }: { toke
   );
 }
 
-function PhotoDetail({ photo, token, onClose }: { photo: Photo, token: string, onClose: () => void }) {
+function PhotoDetail({ photo, token, onClose, onDelete }: { photo: Photo, token: string, onClose: () => void, onDelete: (id: number) => void }) {
   const exif = JSON.parse(photo.exif_data || "{}");
   const tags = photo.ai_tags ? photo.ai_tags.split(",").map(t => t.trim()) : [];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center sm:p-4">
+    <div className="fixed inset-0 z-[100] flex items-center justify-center sm:p-4">
       <motion.div 
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -737,11 +1239,25 @@ function PhotoDetail({ photo, token, onClose }: { photo: Photo, token: string, o
       />
       <motion.div 
         layoutId={`photo-${photo.id}`}
+        onClick={(e) => e.stopPropagation()}
         className="relative w-full max-w-6xl h-full sm:h-[85vh] bg-[#0a0a0a] sm:rounded-3xl overflow-hidden flex flex-col md:flex-row border border-white/10"
       >
-        <button onClick={onClose} className="absolute top-4 left-4 z-10 p-2 bg-black/50 hover:bg-black/80 rounded-full transition-colors">
-          <X className="w-6 h-6" />
-        </button>
+        <div className="absolute top-4 left-4 z-10 flex gap-2">
+          <button onClick={onClose} className="p-2 bg-black/50 hover:bg-black/80 rounded-full transition-colors">
+            <X className="w-6 h-6" />
+          </button>
+          <button 
+            onClick={(e) => {
+              console.log("Delete button clicked for photo:", photo.id);
+              e.stopPropagation();
+              onDelete(photo.id);
+            }} 
+            className="p-3 bg-red-600 hover:bg-red-700 text-white rounded-full shadow-lg transition-all active:scale-90 cursor-pointer"
+            title="Delete Photo"
+          >
+            <Trash2 className="w-6 h-6" />
+          </button>
+        </div>
 
         {/* Image Area */}
         <div className="flex-1 bg-black flex items-center justify-center overflow-hidden">
@@ -769,6 +1285,24 @@ function PhotoDetail({ photo, token, onClose }: { photo: Photo, token: string, o
               <p className="text-sm leading-relaxed text-white/80 italic">
                 "{photo.ai_description}"
               </p>
+            </div>
+          )}
+
+          {(photo.location_name || (photo.latitude && photo.longitude)) && (
+            <div className="mb-6">
+              <h4 className="text-[10px] uppercase tracking-widest text-white/40 font-bold mb-2 flex items-center gap-2">
+                <MapPin className="w-3 h-3" /> Location
+              </h4>
+              <div className="bg-white/5 border border-white/10 rounded-xl p-3">
+                <p className="text-sm font-medium text-white/90 mb-1">
+                  {photo.location_name || "已识别地理位置"}
+                </p>
+                {photo.latitude && photo.longitude && (
+                  <p className="text-[10px] text-white/40 font-mono">
+                    {photo.latitude.toFixed(4)}°N, {photo.longitude.toFixed(4)}°E
+                  </p>
+                )}
+              </div>
             </div>
           )}
 
@@ -816,6 +1350,61 @@ function PhotoDetail({ photo, token, onClose }: { photo: Photo, token: string, o
               </div>
             )}
           </div>
+        </div>
+      </motion.div>
+    </div>
+  );
+}
+
+function RemoteImportModal({ token, onClose, onRefresh }: { token: string, onClose: () => void, onRefresh: () => void }) {
+  const remoteUrl = `${window.location.origin}/remote-upload?token=${token}`;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <motion.div 
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0 }}
+        onClick={onClose}
+        className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+      />
+      <motion.div 
+        initial={{ opacity: 0, scale: 0.95 }}
+        animate={{ opacity: 1, scale: 1 }}
+        exit={{ opacity: 0, scale: 0.95 }}
+        className="relative w-full max-w-md bg-[#111] border border-white/10 rounded-3xl p-8 text-center"
+      >
+        <button onClick={onClose} className="absolute top-4 right-4 p-2 hover:bg-white/10 rounded-full transition-colors">
+          <X className="w-5 h-5" />
+        </button>
+        
+        <div className="w-16 h-16 bg-white/5 rounded-2xl flex items-center justify-center mx-auto mb-6">
+          <QrCode className="w-8 h-8 text-white" />
+        </div>
+        
+        <h2 className="text-2xl font-bold mb-2">远程导入图片</h2>
+        <p className="text-sm text-white/40 mb-8">请使用手机扫描下方二维码，即可在手机上选择并上传图片到此相册。</p>
+        
+        <div className="bg-white p-4 rounded-2xl inline-block mb-8">
+          <QRCodeSVG value={remoteUrl} size={200} level="H" />
+        </div>
+        
+        <div className="space-y-4">
+          <button 
+            onClick={() => { onRefresh(); onClose(); }}
+            className="w-full bg-white text-black font-bold py-3 rounded-xl hover:bg-white/90 transition-colors flex items-center justify-center gap-2"
+          >
+            <RefreshCw className="w-4 h-4" />
+            <span>上传完成，刷新相册</span>
+          </button>
+          
+          <div className="flex items-center gap-3 text-left p-4 bg-white/5 rounded-2xl border border-white/5">
+            <div className="w-8 h-8 rounded-full bg-emerald-500/20 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+            </div>
+            <p className="text-xs text-white/60">无需在手机上重新登录，扫描即连</p>
+          </div>
+          <p className="text-[10px] text-white/20 break-all">{remoteUrl}</p>
         </div>
       </motion.div>
     </div>
